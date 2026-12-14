@@ -72,6 +72,18 @@ pub fn encrypt_to_writer<W: Write + Send + Sync>(
             .revoked(false)
             .for_transport_encryption()
         {
+            // Con esponente 1 (o comunque pari) RSA non protegge nulla: la
+            // chiave di sessione uscirebbe leggibile, esponendo il messaggio
+            // anche agli altri destinatari. Sequoia non lo controlla in cifratura.
+            if let openpgp::crypto::mpi::PublicKey::RSA { e, .. } = ka.key().mpis() {
+                let e = e.value();
+                if e == [1u8] || e.last().is_none_or(|b| b % 2 == 0) {
+                    anyhow::bail!(
+                        "la chiave di cifratura di questo contatto è difettosa e non protegge i messaggi (fingerprint {})",
+                        cert.fingerprint()
+                    );
+                }
+            }
             recipient_keys.push(openpgp::serialize::stream::Recipient::from(ka));
             has_encryption_key = true;
         }
@@ -164,10 +176,33 @@ pub struct DecryptedBytes {
     pub signature: SignatureStatus,
 }
 
+/// Errore per un input senza strato di cifratura (solo testo o solo firmato).
+const NOT_ENCRYPTED: &str = "questo messaggio NON è cifrato, quindi Sigillo non lo apre: chiunque lo abbia intercettato può averlo letto, e la sola firma non lo nasconde. Chiedi al mittente di inviartelo cifrato";
+
+/// Perché il decifratore non è riuscito nemmeno ad aprire il messaggio.
+fn open_error(found_matching_key: bool, not_encrypted: bool) -> anyhow::Error {
+    anyhow::anyhow!(if found_matching_key {
+        "impossibile decifrare il messaggio: la chiave corrisponde ma il contenuto sembra danneggiato"
+    } else if not_encrypted {
+        NOT_ENCRYPTED
+    } else {
+        "questo messaggio non è indirizzato a te: nessuna delle tue chiavi corrisponde"
+    })
+}
+
 struct Helper<'a> {
     identity: &'a Cert,
     contacts: &'a [Cert],
     found_matching_key: Rc<RefCell<bool>>,
+    /// Vero solo dopo che una nostra chiave ha aperto davvero lo strato
+    /// cifrato. Il decifratore di Sequoia accetta anche messaggi che non
+    /// ne hanno uno: vanno rifiutati prima di consegnare un solo byte.
+    decrypted: bool,
+    /// Posizione, nell'albero dei pacchetti, degli strati cifrati incontrati.
+    encryption_paths: Vec<Vec<usize>>,
+    /// Vero se c'è del contenuto fuori da uno strato cifrato. Condiviso
+    /// perché, se l'apertura fallisce, l'aiutante non viene restituito.
+    not_encrypted: Rc<RefCell<bool>>,
     signature: SignatureStatus,
     /// Condiviso con chi decifra "a flusso", che puo' leggere il nome
     /// file non appena il pacchetto dei dati letterali e' stato visto.
@@ -205,6 +240,34 @@ impl<'a> VerificationHelper for Helper<'a> {
     }
 
     fn inspect(&mut self, pp: &PacketParser) -> Result<()> {
+        let path = pp.path();
+        match pp.packet {
+            Packet::SEIP(_) | Packet::AED(_) => {
+                self.encryption_paths.push(path.to_vec());
+                *self.not_encrypted.borrow_mut() = false;
+            }
+            // Il contenuto deve stare *dentro* uno strato cifrato, non solo
+            // venire dopo: con pacchetti "marker" messi ad arte Sequoia può
+            // prendere per interno un contenuto che sta fuori, e consegnarlo
+            // prima di accorgersene.
+            Packet::Literal(_) => {
+                let inside = self
+                    .encryption_paths
+                    .iter()
+                    .any(|layer| path.len() > layer.len() && path.starts_with(layer));
+                if !inside {
+                    *self.not_encrypted.borrow_mut() = true;
+                }
+            }
+            // Messaggi solo firmati: spesso Sequoia li rifiuta da sé
+            // (compressione, firma in chiaro), e va detto il motivo vero.
+            Packet::CompressedData(_) | Packet::OnePassSig(_) | Packet::Signature(_)
+                if self.encryption_paths.is_empty() =>
+            {
+                *self.not_encrypted.borrow_mut() = true;
+            }
+            _ => {}
+        }
         if let Packet::Literal(lit) = &pp.packet {
             if let Some(name) = lit.filename() {
                 *self.filename.borrow_mut() = Some(String::from_utf8_lossy(name).into_owned());
@@ -254,6 +317,7 @@ impl<'a> DecryptionHelper for Helper<'a> {
                     let mut keypair = ka.key().clone().into_keypair()?;
                     if let Some((algo, session_key)) = pkesk.decrypt(&mut keypair, sym_algo) {
                         if decrypt(algo, &session_key) {
+                            self.decrypted = true;
                             return Ok(Some(self.identity.fingerprint()));
                         }
                     }
@@ -272,11 +336,15 @@ fn decrypt_raw(
 ) -> Result<(Vec<u8>, Option<String>, SignatureStatus)> {
     let p = &StandardPolicy::new();
     let found_matching_key = Rc::new(RefCell::new(false));
+    let not_encrypted = Rc::new(RefCell::new(false));
 
     let helper = Helper {
         identity,
         contacts,
         found_matching_key: found_matching_key.clone(),
+        decrypted: false,
+        encryption_paths: Vec::new(),
+        not_encrypted: not_encrypted.clone(),
         signature: SignatureStatus::Unsigned,
         filename: Rc::new(RefCell::new(None)),
     };
@@ -284,17 +352,10 @@ fn decrypt_raw(
     let mut decryptor = DecryptorBuilder::from_bytes(input)
         .context("il contenuto non è un messaggio OpenPGP valido, o è danneggiato")?
         .with_policy(p, None, helper)
-        .map_err(|_| {
-            if *found_matching_key.borrow() {
-                anyhow::anyhow!(
-                    "impossibile decifrare il messaggio: la chiave corrisponde ma il contenuto sembra danneggiato"
-                )
-            } else {
-                anyhow::anyhow!(
-                    "questo messaggio non è indirizzato a te: nessuna delle tue chiavi corrisponde"
-                )
-            }
-        })?;
+        .map_err(|_| open_error(*found_matching_key.borrow(), *not_encrypted.borrow()))?;
+    if !decryptor.helper_ref().decrypted || *not_encrypted.borrow() {
+        anyhow::bail!(NOT_ENCRYPTED);
+    }
 
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut decryptor, &mut data)
@@ -339,12 +400,16 @@ where
 {
     let p = &StandardPolicy::new();
     let found_matching_key = Rc::new(RefCell::new(false));
+    let not_encrypted = Rc::new(RefCell::new(false));
     let filename = Rc::new(RefCell::new(None));
 
     let helper = Helper {
         identity,
         contacts,
         found_matching_key: found_matching_key.clone(),
+        decrypted: false,
+        encryption_paths: Vec::new(),
+        not_encrypted: not_encrypted.clone(),
         signature: SignatureStatus::Unsigned,
         filename: filename.clone(),
     };
@@ -352,17 +417,10 @@ where
     let mut decryptor = DecryptorBuilder::from_reader(input)
         .context("il contenuto non è un messaggio OpenPGP valido, o è danneggiato")?
         .with_policy(p, None, helper)
-        .map_err(|_| {
-            if *found_matching_key.borrow() {
-                anyhow::anyhow!(
-                    "impossibile decifrare il messaggio: la chiave corrisponde ma il contenuto sembra danneggiato"
-                )
-            } else {
-                anyhow::anyhow!(
-                    "questo messaggio non è indirizzato a te: nessuna delle tue chiavi corrisponde"
-                )
-            }
-        })?;
+        .map_err(|_| open_error(*found_matching_key.borrow(), *not_encrypted.borrow()))?;
+    if !decryptor.helper_ref().decrypted || *not_encrypted.borrow() {
+        anyhow::bail!(NOT_ENCRYPTED);
+    }
 
     let name_reader = {
         let filename = filename.clone();
