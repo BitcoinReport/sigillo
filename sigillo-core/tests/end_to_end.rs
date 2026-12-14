@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::io::Write;
 
 use sigillo_core::{attachment, composite, contacts, identity, message};
 
@@ -589,4 +590,261 @@ fn streaming_decryption_by_the_wrong_recipient_is_refused_before_any_content() {
     });
     assert!(result.is_err());
     assert!(!consumed, "il contenuto non deve essere consegnato a chi non e' il destinatario");
+}
+
+// ---------- Messaggi NON cifrati: "Decifra" non deve mai accettarli ----------
+
+/// Costruisce un messaggio OpenPGP senza alcuno strato di cifratura.
+fn not_encrypted(body: &[u8], signer: Option<&identity::Identity>, armor: bool, cleartext: bool) -> Vec<u8> {
+    use sequoia_openpgp::policy::StandardPolicy;
+    use sequoia_openpgp::serialize::stream::{Armorer, LiteralWriter, Message, Signer};
+
+    let mut sink = Vec::new();
+    {
+        let mut message = Message::new(&mut sink);
+        if armor && !cleartext {
+            message = Armorer::new(message).build().unwrap();
+        }
+        if let Some(identity) = signer {
+            let keypair = identity
+                .cert
+                .keys()
+                .secret()
+                .with_policy(&StandardPolicy::new(), None)
+                .for_signing()
+                .next()
+                .unwrap()
+                .key()
+                .clone()
+                .into_keypair()
+                .unwrap();
+            let builder = Signer::new(message, keypair);
+            let builder = if cleartext { builder.cleartext() } else { builder };
+            message = builder.build().unwrap();
+        }
+        if !cleartext {
+            message = LiteralWriter::new(message).build().unwrap();
+        }
+        message.write_all(body).unwrap();
+        message.finalize().unwrap();
+    }
+    sink
+}
+
+#[test]
+fn unencrypted_messages_are_refused() {
+    let alice = alice();
+    let bob = bob();
+    let contacts = [alice.cert.clone()];
+    let cases = [
+        ("solo testo, armored", not_encrypted(b"mai cifrato", None, true, false)),
+        ("solo testo, binario", not_encrypted(b"mai cifrato", None, false, false)),
+        ("solo firmato, armored", not_encrypted(b"solo firmato", Some(&alice), true, false)),
+        ("solo firmato, binario", not_encrypted(b"solo firmato", Some(&alice), false, false)),
+        ("firmato in chiaro", not_encrypted(b"firma in chiaro\n", Some(&alice), true, true)),
+    ];
+    let mut accepted = Vec::new();
+    for (name, message_bytes) in &cases {
+        match message::decrypt_bytes(&bob.cert, &contacts, message_bytes) {
+            Ok(_) => accepted.push(*name),
+            Err(e) => assert!(format!("{e:#}").contains("NON è cifrato"), "{name}: {e:#}"),
+        }
+    }
+    assert!(accepted.is_empty(), "accettati come decifrati: {accepted:?}");
+}
+
+#[test]
+fn unencrypted_content_is_never_delivered_to_the_consumer() {
+    let alice = alice();
+    let bob = bob();
+    // Oltre il buffer interno di Sequoia (25 MB): qui la firma viene
+    // controllata solo a fine flusso, quindi il rifiuto deve arrivare prima.
+    for body in [vec![b'a'; 1_000], vec![b'a'; 26 * 1024 * 1024]] {
+        let message_bytes = not_encrypted(&body, Some(&alice), false, false);
+        let mut consumed = false;
+        let result = message::decrypt_streaming(&bob.cert, &[], std::io::Cursor::new(message_bytes), |_plain, _| {
+            consumed = true;
+            Ok(())
+        });
+        assert!(result.is_err(), "{} byte: accettato", body.len());
+        assert!(!consumed, "{} byte: contenuto consegnato", body.len());
+    }
+}
+
+// ---------- Chiavi RSA difettose: non si cifra verso di loro ----------
+
+/// Contatto con una sottochiave di cifratura RSA dall'esponente scelto: la
+/// firma che la lega al certificato e' regolare, ma con 1 (o un pari)
+/// "cifrare" non protegge.
+fn contact_with_rsa_exponent(exponent: u8) -> sequoia_openpgp::Cert {
+    use sequoia_openpgp::crypto::mpi;
+    use sequoia_openpgp::packet::key::{Key4, PublicParts, SubordinateRole};
+    use sequoia_openpgp::packet::prelude::*;
+    use sequoia_openpgp::types::{KeyFlags, PublicKeyAlgorithm, SignatureType};
+
+    let (owner, _) = sequoia_openpgp::cert::CertBuilder::new()
+        .add_userid("Difettosa <difettosa@example.invalid>")
+        .generate()
+        .unwrap();
+    let primary = owner.primary_key().key().clone();
+    let mut signer = primary.clone().parts_into_secret().unwrap().into_keypair().unwrap();
+    let modulus = openssl::rsa::Rsa::generate(3072).unwrap().n().to_vec();
+    let subkey: Key<PublicParts, SubordinateRole> = Key4::new(
+        primary.creation_time(),
+        PublicKeyAlgorithm::RSAEncryptSign,
+        mpi::PublicKey::RSA { e: mpi::MPI::new(&[exponent]), n: mpi::MPI::new(&modulus) },
+    )
+    .unwrap()
+    .into();
+    let binding = SignatureBuilder::new(SignatureType::SubkeyBinding)
+        .set_key_flags(KeyFlags::empty().set_transport_encryption())
+        .unwrap()
+        .sign_subkey_binding(&mut signer, &primary, &subkey)
+        .unwrap();
+
+    let mut packets: Vec<sequoia_openpgp::Packet> = owner.into_tsk().into_packets().collect();
+    packets.push(subkey.into());
+    packets.push(binding.into());
+    sequoia_openpgp::Cert::try_from(packets).unwrap()
+}
+
+#[test]
+fn a_contact_with_a_degenerate_rsa_key_is_refused_even_among_good_ones() {
+    let alice = alice();
+    let bob = bob();
+    for exponent in [1u8, 2] {
+        let recipients = [bob.cert.clone(), contact_with_rsa_exponent(exponent)];
+        let error = message::encrypt(&alice.cert, &recipients, "segreto", false)
+            .expect_err("il messaggio non sarebbe protetto");
+        assert!(format!("{error:#}").contains("difettosa"), "esponente {exponent}: {error:#}");
+    }
+}
+
+/// Uscite vere di GnuPG con le opzioni predefinite, che comprimono: Sigillo
+/// non le sa leggere, ma deve dire che non sono cifrate e non che sono
+/// indirizzate ad altri. Firmate con una chiave usa e getta.
+const GPG_STORE: &str = "\
+-----BEGIN PGP MESSAGE-----\n\
+\n\
+owFbo53EmqtXUlGSrZCUl5yfV5KaV1qSr5CSqVBQlF+WqKOQl5+nkJyZVpRYks8F\n\
+AA==\n\
+=9utV\n\
+-----END PGP MESSAGE-----\n";
+const GPG_SIGN: &str = "\
+-----BEGIN PGP MESSAGE-----\n\
+\n\
+owGbwMvMwCW26FCHV/6jkmrGNdpJrLl6JRUl2QpJecn5eSWpeaUl+QopmQoFRfll\n\
+iToKefl5CsmZaUWJJflcHRNZGMS4GCzFFFlYfmobGf+60u1wPuwZzDBWJpAh0iIN\n\
+DEDAwsCXm5hXaqRjpGeqbahnaKRjoGPMwMUpAFP98QDD/3iHRVHra2bMlwn1mM5V\n\
+rqJQqjT7zc8177u+z2ArzRWX/s3I8McrfYPl6tcmNjfPy1+5pNkiaXBoQ2hEyocT\n\
+LYvPWO2S5AEA\n\
+=qqyY\n\
+-----END PGP MESSAGE-----\n";
+
+#[test]
+fn compressed_unencrypted_gpg_messages_say_why_they_are_refused() {
+    let bob = bob();
+    for (name, armored) in [("gpg --store", GPG_STORE), ("gpg --sign", GPG_SIGN)] {
+        let error = message::decrypt(&bob.cert, &[], armored).expect_err(name);
+        assert!(format!("{error:#}").contains("NON è cifrato"), "{name}: {error:#}");
+    }
+}
+
+/// L'errore nuovo non deve comparire per un messaggio cifrato per altri.
+#[test]
+fn a_message_for_someone_else_is_not_reported_as_unencrypted() {
+    let alice = alice();
+    let bob = bob();
+    let mallory = identity::generate(identity::SeedWordCount::Twelve, "Mallory").unwrap();
+    let ciphertext = message::encrypt(&alice.cert, &[bob.cert.clone()], "solo per Bob", true).unwrap();
+    let error = message::decrypt(&mallory.cert, &[], &ciphertext).unwrap_err();
+    assert!(format!("{error:#}").contains("non è indirizzato a te"), "{error:#}");
+}
+
+// ---------- Contenuto fuori dallo strato cifrato ----------
+
+/// Messaggio costruito a mano: uno strato cifrato per il destinatario che
+/// contiene solo pacchetti "marker", seguito, FUORI dalla cifratura, da
+/// `outside`. Per chi lo apre lo strato cifrato esiste davvero, ma il
+/// contenuto non ci sta dentro.
+fn content_after_an_empty_encrypted_layer(recipient: &sequoia_openpgp::Cert, outside: &[u8]) -> Vec<u8> {
+    use sequoia_openpgp::crypto::SessionKey;
+    use sequoia_openpgp::packet::prelude::PKESK3;
+    use sequoia_openpgp::policy::StandardPolicy;
+    use sequoia_openpgp::serialize::Serialize;
+    use sequoia_openpgp::types::SymmetricAlgorithm;
+
+    let policy = StandardPolicy::new();
+    let key = recipient
+        .keys()
+        .with_policy(&policy, None)
+        .for_transport_encryption()
+        .next()
+        .unwrap()
+        .key()
+        .clone();
+    let session_key = SessionKey::from(vec![7u8; 32]);
+    let pkesk = PKESK3::for_recipient(SymmetricAlgorithm::AES256, &session_key, &key).unwrap();
+
+    // Tre modi di scrivere un pacchetto marker, scelti perche' gli ultimi
+    // 22 byte (dove starebbe il controllo di integrita') siano marker interi.
+    let marker_long: &[u8] = &[0xCA, 0xFF, 0, 0, 0, 3, b'P', b'G', b'P'];
+    let marker_old: &[u8] = &[0xAA, 0, 0, 0, 3, b'P', b'G', b'P'];
+    let marker_short: &[u8] = &[0xCA, 3, b'P', b'G', b'P'];
+    let mut clear = vec![7u8; 18];
+    clear.extend([marker_long, marker_old, marker_long, marker_short].concat());
+    let encrypted = openssl::symm::encrypt(
+        openssl::symm::Cipher::aes_256_cfb128(),
+        &[7u8; 32],
+        Some(&[0u8; 16]),
+        &clear,
+    )
+    .unwrap();
+
+    let mut message = Vec::new();
+    sequoia_openpgp::Packet::from(pkesk).serialize(&mut message).unwrap();
+    message.extend([0xD2, encrypted.len() as u8 + 1, 0x01]);
+    message.extend(encrypted);
+    message.extend_from_slice(outside);
+    message
+}
+
+#[test]
+fn content_outside_the_encrypted_layer_is_never_delivered() {
+    let bob = bob();
+    // Oltre il buffer interno di Sequoia, dove l'errore di struttura
+    // arriverebbe solo dopo aver gia' consegnato dei dati.
+    let literal = not_encrypted(&vec![b'a'; 27 * 1024 * 1024], None, false, false);
+    // Lo stesso, avvolto in un pacchetto "compresso" senza compressione.
+    let mut wrapped = vec![0xC8, 0xFF];
+    wrapped.extend((literal.len() as u32 + 1).to_be_bytes());
+    wrapped.push(0);
+    wrapped.extend_from_slice(&literal);
+
+    for (name, outside) in [("letterale", literal), ("contenitore", wrapped)] {
+        let message_bytes = content_after_an_empty_encrypted_layer(&bob.cert, &outside);
+        let mut consumed = false;
+        let result = message::decrypt_streaming(&bob.cert, &[], std::io::Cursor::new(message_bytes), |_plain, _| {
+            consumed = true;
+            Ok(())
+        });
+        assert!(!consumed, "{name}: contenuto mai cifrato consegnato all'app");
+        let error = result.err().expect(name);
+        assert!(format!("{error:#}").contains("NON è cifrato"), "{name}: {error:#}");
+    }
+}
+
+/// Il contenuto puo' stare dentro lo strato cifrato anche se attorno c'e'
+/// altro: qui un contenitore senza compressione avvolge un messaggio cifrato,
+/// e non va scambiato per un messaggio non cifrato.
+#[test]
+fn an_uncompressed_wrapper_around_encryption_is_still_opened() {
+    let alice = alice();
+    let bob = bob();
+    let inner = message::encrypt_bytes(&alice.cert, &[bob.cert.clone()], b"dentro", None, false, false).unwrap();
+    let mut wrapped = vec![0xC8, 0xFF];
+    wrapped.extend((inner.len() as u32 + 1).to_be_bytes());
+    wrapped.push(0);
+    wrapped.extend(inner);
+    assert_eq!(message::decrypt_bytes(&bob.cert, &[], &wrapped).unwrap().data, b"dentro");
 }

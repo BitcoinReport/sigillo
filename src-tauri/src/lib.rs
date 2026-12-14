@@ -1846,6 +1846,32 @@ mod tests {
     }
 
     #[test]
+    fn an_unencrypted_message_is_reported_as_such() {
+        let alice = identity::generate(identity::SeedWordCount::Twelve, "Alice").unwrap();
+        let bob = identity::generate(identity::SeedWordCount::Twelve, "Bob").unwrap();
+        let mut sink = Vec::new();
+        {
+            use sequoia_openpgp::serialize::stream::{LiteralWriter, Message};
+            let mut literal = LiteralWriter::new(Message::new(&mut sink)).build().unwrap();
+            std::io::Write::write_all(&mut literal, b"mai cifrato").unwrap();
+            literal.finalize().unwrap();
+        }
+
+        let certs = vec![alice.cert.clone(), bob.cert.clone()];
+        let err = match decrypt_streaming_with_any_cert(
+            &certs,
+            &[],
+            &|| Ok(Box::new(std::io::Cursor::new(sink.clone())) as CipherInput<'_>),
+            &mut text_consumer(),
+            &mut || {},
+        ) {
+            Ok(_) => panic!("un messaggio non cifrato non deve essere accettato"),
+            Err(e) => e,
+        };
+        assert!(err.contains("NON è cifrato"), "{err}");
+    }
+
+    #[test]
     fn a_damaged_message_is_not_reported_as_addressed_to_someone_else() {
         // Con piu' identita', l'errore utile ("danneggiato") non deve
         // essere coperto da quello generico delle identita' sbagliate.
