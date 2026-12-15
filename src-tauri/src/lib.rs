@@ -1871,6 +1871,42 @@ mod tests {
         assert!(err.contains("NON è cifrato"), "{err}");
     }
 
+    /// Un messaggio tagliato non deve mai dare "errore interno" né un
+    /// contenuto parziale, con piu' identita' e a qualunque lunghezza.
+    #[test]
+    fn a_message_cut_short_gives_a_clear_error_in_the_app() {
+        let alice = identity::generate(identity::SeedWordCount::Twelve, "Alice").unwrap();
+        let bob = identity::generate(identity::SeedWordCount::Twelve, "Bob").unwrap();
+        let carol = identity::generate(identity::SeedWordCount::Twelve, "Carol").unwrap();
+        let full = message::encrypt_bytes(&alice.cert, &[bob.cert.clone()], b"ciao Bob", None, false, false).unwrap();
+
+        let certs = vec![carol.cert.clone(), bob.cert.clone()];
+        let mut explained = 0;
+        for n in 0..full.len() {
+            let cut = full[..n].to_vec();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decrypt_streaming_with_any_cert(
+                    &certs,
+                    &[],
+                    &|| Ok(Box::new(std::io::Cursor::new(cut.clone())) as CipherInput<'_>),
+                    &mut text_consumer(),
+                    &mut || {},
+                )
+            }));
+            match result {
+                Err(_) => panic!("{n}/{} byte: panico nella decifratura", full.len()),
+                Ok(Ok(_)) => panic!("{n}/{} byte: un messaggio tagliato risulta valido", full.len()),
+                Ok(Err(e)) => {
+                    assert!(!e.contains("errore interno"), "{n}/{} byte: {e}", full.len());
+                    if e.contains("sembra incompleto o danneggiato") {
+                        explained += 1;
+                    }
+                }
+            }
+        }
+        assert!(explained > 0, "nessun taglio ha dato la spiegazione sul messaggio incompleto");
+    }
+
     #[test]
     fn a_damaged_message_is_not_reported_as_addressed_to_someone_else() {
         // Con piu' identita', l'errore utile ("danneggiato") non deve

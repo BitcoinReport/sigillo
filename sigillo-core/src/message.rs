@@ -329,7 +329,30 @@ impl<'a> DecryptionHelper for Helper<'a> {
     }
 }
 
+/// Errore per un messaggio che la libreria OpenPGP non riesce nemmeno a
+/// leggere fino in fondo, tipicamente perché è arrivato tagliato.
+const INCOMPLETE: &str = "il messaggio sembra incompleto o danneggiato: potrebbe essere stato tagliato (copia incompleta o scaricamento interrotto)";
+
+/// Su certi messaggi tagliati la libreria OpenPGP va in panico invece di
+/// restituire un errore. Qui il panico diventa un errore normale, così
+/// chi chiama (e l'interfaccia) lo gestisce come ogni altro messaggio
+/// rovinato, compresa la pulizia di quanto già scritto su disco.
+fn contain_panics<T>(job: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(INCOMPLETE)),
+    }
+}
+
 fn decrypt_raw(
+    identity: &Cert,
+    contacts: &[Cert],
+    input: &[u8],
+) -> Result<(Vec<u8>, Option<String>, SignatureStatus)> {
+    contain_panics(|| decrypt_raw_unguarded(identity, contacts, input))
+}
+
+fn decrypt_raw_unguarded(
     identity: &Cert,
     contacts: &[Cert],
     input: &[u8],
@@ -389,6 +412,19 @@ pub struct StreamOutcome<T> {
 /// restituisce `Ok`, e scartare qualunque file scritto in `consume`
 /// altrimenti.
 pub fn decrypt_streaming<R, T, F>(
+    identity: &Cert,
+    contacts: &[Cert],
+    input: R,
+    consume: F,
+) -> Result<StreamOutcome<T>>
+where
+    R: std::io::Read + Send + Sync,
+    F: FnOnce(&mut dyn std::io::Read, &dyn Fn() -> Option<String>) -> Result<T>,
+{
+    contain_panics(|| decrypt_streaming_unguarded(identity, contacts, input, consume))
+}
+
+fn decrypt_streaming_unguarded<R, T, F>(
     identity: &Cert,
     contacts: &[Cert],
     input: R,

@@ -848,3 +848,56 @@ fn an_uncompressed_wrapper_around_encryption_is_still_opened() {
     wrapped.extend(inner);
     assert_eq!(message::decrypt_bytes(&bob.cert, &[], &wrapped).unwrap().data, b"dentro");
 }
+
+/// Prova ogni lunghezza di taglio di `full` con entrambi i decifratori:
+/// nessun panico, e se il messaggio si apre il contenuto dev'essere quello
+/// completo. Restituisce, per ogni problema, una riga di spiegazione.
+fn truncation_problems(recipient: &identity::Identity, full: &[u8], expected: &[u8], label: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for n in 0..full.len() {
+        let cut = &full[..n];
+        let raw = std::panic::catch_unwind(|| message::decrypt_bytes(&recipient.cert, &[], cut));
+        let stream = std::panic::catch_unwind(|| {
+            message::decrypt_streaming(&recipient.cert, &[], std::io::Cursor::new(cut), |plain, _| {
+                let mut data = Vec::new();
+                plain.read_to_end(&mut data)?;
+                Ok(data)
+            })
+        });
+        match raw {
+            Err(_) => problems.push(format!("{label}, {n}/{} byte: panico (in memoria)", full.len())),
+            Ok(Ok(d)) if d.data != expected => {
+                problems.push(format!("{label}, {n}/{} byte: contenuto parziale (in memoria)", full.len()))
+            }
+            Ok(Err(e)) if format!("{e:#}").contains("errore interno") => {
+                problems.push(format!("{label}, {n}/{} byte: errore non spiegato: {e:#}", full.len()))
+            }
+            _ => {}
+        }
+        match stream {
+            Err(_) => problems.push(format!("{label}, {n}/{} byte: panico (a flusso)", full.len())),
+            Ok(Ok(o)) if o.value != expected => {
+                problems.push(format!("{label}, {n}/{} byte: contenuto parziale (a flusso)", full.len()))
+            }
+            _ => {}
+        }
+    }
+    problems
+}
+
+/// Un messaggio arrivato a metà (copia-incolla incompleto, scaricamento
+/// interrotto) deve dare un errore normale, a qualunque lunghezza sia
+/// tagliato: mai un panico della libreria, mai un contenuto parziale.
+#[test]
+fn a_message_cut_short_at_any_length_gives_a_normal_error() {
+    let alice = alice();
+    let bob = bob();
+    let mut problems = Vec::new();
+    for (sign, armor) in [(false, false), (true, false), (false, true), (true, true)] {
+        let plain = b"Un messaggio breve, per provare ogni taglio possibile.".to_vec();
+        let full = message::encrypt_bytes(&alice.cert, &[bob.cert.clone()], &plain, Some("nota.txt"), sign, armor).unwrap();
+        let label = format!("firma={sign} armor={armor}");
+        problems.extend(truncation_problems(&bob, &full, &plain, &label));
+    }
+    assert!(problems.is_empty(), "{} problemi, per esempio:\n{}", problems.len(), problems.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+}
