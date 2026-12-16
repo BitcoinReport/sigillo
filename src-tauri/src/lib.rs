@@ -2214,6 +2214,38 @@ mod tests {
         }
     }
 
+    /// Allegato tagliato a qualunque lunghezza (tutti i primi byte, poi a
+    /// passo): sempre un errore normale, mai un panico, nessun file decifrato
+    /// sul disco.
+    #[test]
+    fn an_attachment_cut_short_never_panics_or_leaves_files_behind() {
+        let alice = identity::generate(identity::SeedWordCount::Twelve, "Alice").unwrap();
+        let bob = identity::generate(identity::SeedWordCount::Twelve, "Bob").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = attachments::AttachmentStore::new(dir.path().join("anteprime"));
+        let file = write_source(dir.path(), "segreto.pdf", &[b"%PDF-1.7\n".to_vec(), pseudo_random_bytes(300_000, 4)].concat());
+
+        for (text, sign, armor) in [(Some("testo"), false, false), (None, true, false), (Some("firmato"), true, true)] {
+            let cipher = encrypt_like_the_commands(dir.path(), &alice, &bob, text, &file, sign, armor, None);
+            let good = std::fs::read(&cipher).unwrap();
+            let lengths = (0..400.min(good.len())).chain((400..good.len()).step_by(1009));
+            for n in lengths {
+                let path = dir.path().join("tagliato.gpg");
+                std::fs::write(&path, &good[..n]).unwrap();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decrypt_like_the_commands(&store, &bob, &[], &path, false, &no_network)
+                }));
+                match result {
+                    Err(_) => panic!("{n}/{} byte: panico nella decifratura", good.len()),
+                    Ok(Ok(_)) => panic!("{n}/{} byte: un allegato tagliato risulta valido", good.len()),
+                    Ok(Err(e)) => assert!(!e.contains("errore interno"), "{n}/{} byte: {e}", good.len()),
+                }
+                let left = std::fs::read_dir(store.root()).map(|d| d.count()).unwrap_or(0);
+                assert_eq!(left, 0, "{n}/{} byte: nessun file decifrato deve restare", good.len());
+            }
+        }
+    }
+
     #[test]
     fn a_timelocked_attachment_stays_off_the_disk_until_the_height_is_reached() {
         let alice = identity::generate(identity::SeedWordCount::Twelve, "Alice").unwrap();

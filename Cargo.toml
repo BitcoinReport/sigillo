@@ -5,6 +5,11 @@ members = [
     "src-tauri",
 ]
 
+# La difesa contro i messaggi tagliati (message::contain_panics) funziona solo
+# se un panico "svolge" lo stack. Con "abort" l'app si chiuderebbe: non cambiarlo.
+[profile.release]
+panic = "unwind"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
