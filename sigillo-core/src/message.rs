@@ -330,13 +330,20 @@ impl<'a> DecryptionHelper for Helper<'a> {
 }
 
 /// Errore per un messaggio che la libreria OpenPGP non riesce nemmeno a
-/// leggere fino in fondo, tipicamente perché è arrivato tagliato.
-const INCOMPLETE: &str = "il messaggio sembra incompleto o danneggiato: potrebbe essere stato tagliato (copia incompleta o scaricamento interrotto)";
+/// leggere fino in fondo: tipicamente tagliato, ma può essere anche rovinato.
+const INCOMPLETE: &str = "il messaggio sembra incompleto o danneggiato (per esempio tagliato: copia incompleta o scaricamento interrotto)";
 
 /// Su certi messaggi tagliati la libreria OpenPGP va in panico invece di
 /// restituire un errore. Qui il panico diventa un errore normale, così
 /// chi chiama (e l'interfaccia) lo gestisce come ogni altro messaggio
 /// rovinato, compresa la pulizia di quanto già scritto su disco.
+///
+/// Vale solo con `panic = "unwind"` (vedi `[profile.release]` in Cargo.toml).
+/// Un panico nel `consume` di `decrypt_streaming` (codice dell'app, non della
+/// libreria) finisce nello stesso errore: i file scritti vengono comunque
+/// scartati e nulla resta sul disco, ma il testo è meno preciso. Non si può
+/// separare con sicurezza: i panici della libreria avvengono anche mentre
+/// `consume` legge il flusso.
 fn contain_panics<T>(job: impl FnOnce() -> Result<T>) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
         Ok(result) => result,

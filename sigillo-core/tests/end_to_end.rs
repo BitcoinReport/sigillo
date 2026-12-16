@@ -900,4 +900,12 @@ fn a_message_cut_short_at_any_length_gives_a_normal_error() {
         problems.extend(truncation_problems(&bob, &full, &plain, &label));
     }
     assert!(problems.is_empty(), "{} problemi, per esempio:\n{}", problems.len(), problems.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+
+    // E almeno un taglio deve dare la spiegazione chiara, non un errore generico.
+    let full = message::encrypt_bytes(&alice.cert, &[bob.cert.clone()], b"ciao", None, false, false).unwrap();
+    let explained = (0..full.len())
+        .filter_map(|n| message::decrypt_bytes(&bob.cert, &[], &full[..n]).err())
+        .filter(|e| format!("{e:#}").contains("sembra incompleto o danneggiato"))
+        .count();
+    assert!(explained > 0, "nessun taglio ha dato la spiegazione sul messaggio incompleto");
 }
